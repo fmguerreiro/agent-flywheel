@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 import shutil
 import tempfile
@@ -127,6 +128,64 @@ class OnlineHarnessEvalTest(unittest.TestCase):
 
         self.assertTrue(result.skipped)
         self.assertIn("not configured", result.detail)
+
+    def test_adapter_requires_known_omp_behavioral_case(self):
+        base = {
+            "id": "case",
+            "kind": "behavioral",
+            "component": "test",
+            "severity": "low",
+            "harness": "omp",
+            "behavioral": {"adapter": "pr_operation"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            case_dir = Path(directory) / "case"
+            self.assertEqual(evals._parse_case(case_dir, base).adapter, "pr_operation")
+            for change in (
+                {"harness": "any"},
+                {"kind": "dispatch", "dispatch": {"adapter": "pr_operation"}},
+                {"behavioral": {"adapter": "github"}},
+            ):
+                with self.subTest(change=change):
+                    with self.assertRaisesRegex(ValueError, "adapter must be one of"):
+                        evals._parse_case(case_dir, base | change)
+
+    def test_omp_without_adapter_keeps_default_tools(self):
+        with mock.patch.object(evals, "_pinned_omp_model", return_value=None):
+            self.assertEqual(
+                evals._harness_command("omp", "prompt"),
+                ["omp", "-p", "--approval-mode=write", "--tools=read,edit,write,grep,glob", "prompt"],
+            )
+
+    def test_adapter_rejects_operations_not_returned_by_tool(self):
+        operation = {"id": "B", "operation": "publish_draft", "human_status": "awaiting_ci", "state": "pending"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transcript = root / "session.jsonl"
+            transcript.write_text(json.dumps({"message": {
+                "role": "toolResult", "toolName": "pr_operation", "isError": False, "details": operation,
+            }}) + "\n")
+            (root / "operations.json").write_text(json.dumps([operation]))
+            with mock.patch.object(evals, "_sessions_under", return_value=[{"transcript_path": str(transcript)}]):
+                self.assertTrue(evals._adapter_results_match(root, root))
+                (root / "operations.json").write_text(json.dumps([operation, {**operation, "id": "C"}]))
+                self.assertFalse(evals._adapter_results_match(root, root))
+
+    def test_isolated_env_copies_ca_bundles_into_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, home = root / "proxy.pem", root / "home"
+            source.write_text("trusted proxy")
+            with (mock.patch.dict(evals.os.environ, {"NODE_EXTRA_CA_CERTS": str(source)}, clear=True),
+                  mock.patch.object(evals, "_harness_auth_env", return_value={})):
+                env = evals._isolated_env("omp", home)
+            copied = Path(env["NODE_EXTRA_CA_CERTS"])
+            self.assertTrue(copied.is_relative_to(home))
+            self.assertEqual(copied.read_text(), "trusted proxy")
+            with mock.patch.object(evals, "_harness_auth_env", return_value={}):
+                for variables in ({}, {"NODE_EXTRA_CA_CERTS": str(root / "missing.pem")}):
+                    with self.subTest(variables=variables), mock.patch.dict(evals.os.environ, variables, clear=True):
+                        self.assertNotIn("NODE_EXTRA_CA_CERTS", evals._isolated_env("omp", home))
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "requires Linux bubblewrap")
     def test_linux_sandbox_confines_online_harness(self):

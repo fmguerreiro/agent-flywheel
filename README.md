@@ -283,6 +283,23 @@ Built-in OMP and Claude Code harnesses still work. `any` still tries OMP first,
 then Claude Code. Autonomous drafting still accepts structural evals only;
 online evals do not enter its patch gate.
 
+An OMP behavioral case can add `adapter = "pr_operation"` under
+`[behavioral]`. The case must set `harness = "omp"`. The harness then exposes
+a `pr_operation` tool that records one pending pull request operation in the
+scratch directory's `operations.json`. The tool accepts the operation names and
+statuses used by the pull request readiness eval, and requires `test_targets`
+only for `run_checks`. It never contacts GitHub. The harness removes forwarded
+GitHub tokens for these cases, copies the adapter into the isolated home, and
+loads only that extension. It also disables the advisor and prewalk for these
+cases, so another model cannot steer or switch the run. Before `verify.sh`
+runs, `operations.json` must match the successful `pr_operation` results in
+the OMP transcript, so a direct file write does not count as an adapter
+operation.
+
+If the invoking shell sets `NODE_EXTRA_CA_CERTS` or `SSL_CERT_FILE`, online
+cases copy the certificate bundle into their isolated home and use that copy.
+Host certificate paths remain unreadable in the sandbox.
+
 Run online cases with `agent-flywheel eval --repo /path/to/repo --base BASE --candidate CANDIDATE --online`.
 
 ## When this does not fit you

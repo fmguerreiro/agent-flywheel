@@ -30,6 +30,7 @@ import tomllib
 CASE_TIMEOUT = 30
 ONLINE_TIMEOUT = 300
 _AUTONOMOUS_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+_ADAPTERS = {"pr_operation": Path(__file__).with_name("pr_operation_adapter.ts")}
 
 # Captured before any run can shadow it: an isolated env hands the harness a
 # temporary HOME, and the real one is still needed to find credentials.
@@ -52,6 +53,7 @@ class Case:
     reject_skill: list[str] = field(default_factory=list)
     fixture: str | None = None
     verify: str | None = None
+    adapter: str | None = None
 
 
 def _required_case_field(value: str | None, case: Case, field: str) -> str:
@@ -76,12 +78,21 @@ def _parse_case(case_dir: Path, data: dict) -> Case:
         raise ValueError(
             f"case id {case_id!r} does not match directory {case_dir.name!r}"
         )
+    harness = data.get("harness", "any")
+    adapter = section.get("adapter")
+    if adapter is not None and (
+        kind != "behavioral" or harness != "omp" or adapter not in _ADAPTERS
+    ):
+        raise ValueError(
+            f"case {case_id!r} adapter must be one of {sorted(_ADAPTERS)} "
+            "on an OMP behavioral case"
+        )
     return Case(
         id=case_id,
         kind=kind,
         component=data["component"],
         severity=data["severity"],
-        harness=data.get("harness", "any"),
+        harness=harness,
         online=bool(data.get("online", False)),
         origin=data.get("origin", ""),
         path=case_dir,
@@ -91,6 +102,7 @@ def _parse_case(case_dir: Path, data: dict) -> Case:
         reject_skill=list(section.get("reject_skill", [])),
         fixture=section.get("fixture"),
         verify=section.get("verify"),
+        adapter=adapter,
     )
 
 
@@ -140,14 +152,16 @@ def _resolve_harness(harness: str) -> str | None:
     return None
 
 
-def _harness_command(harness_bin: str, prompt: str) -> list[str]:
+def _harness_command(
+    harness_bin: str, prompt: str, adapter_path: Path | None = None
+) -> list[str]:
     if harness_bin == "omp":
-        args = [
-            harness_bin,
-            "-p",
-            "--approval-mode=write",
-            "--tools=read,edit,write,grep,glob",
-        ]
+        tools = "read,edit,write,grep,glob"
+        args = [harness_bin, "-p", "--approval-mode=write"]
+        if adapter_path is not None:
+            tools = f"{tools},pr_operation"
+            args.append(f"--trusted-extension={adapter_path}")
+        args.append(f"--tools={tools}")
         if model := _pinned_omp_model():
             args.append(f"--model={model}")
         return [*args, prompt]
@@ -280,7 +294,17 @@ def _run_online_harness(
     prompt: str,
     env: dict[str, str],
 ) -> subprocess.CompletedProcess:
-    args = _harness_command(harness_bin, prompt)
+    adapter_path = None
+    if case.adapter is not None:
+        adapter_dir = home / ".omp" / "eval-adapters"
+        adapter_dir.mkdir(parents=True, exist_ok=True)
+        adapter_path = adapter_dir / f"{case.adapter}.ts"
+        shutil.copyfile(_ADAPTERS[case.adapter], adapter_path)
+    args = _harness_command(harness_bin, prompt, adapter_path)
+    if adapter_path is not None:
+        overlay = home / ".omp" / "eval-adapters" / "settings.yml"
+        overlay.write_text("advisor:\n  enabled: false\nprewalk:\n  enabled: false\n")
+        args[3:3] = ["--config", str(overlay)]
     with ExitStack() as stack:
         fds = ()
         if harness_bin == "omp":
@@ -511,6 +535,10 @@ _ONLINE_CREDENTIAL_VARS = (
     "GITHUB_PERSONAL_ACCESS_TOKEN",
 )
 
+# Proxy CA bundles are public trust anchors, not credentials. Copy them into
+# the isolated home because the sandbox cannot read most host paths.
+_CA_BUNDLE_VARS = ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE")
+
 
 def _base_env() -> dict[str, str]:
     return {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
@@ -523,6 +551,13 @@ def _isolated_env(harness_bin: str, home: Path) -> dict[str, str]:
     tmpdir = home / "tmp"
     tmpdir.mkdir(parents=True, exist_ok=True)
     env["TMPDIR"] = str(tmpdir)
+    for name in _CA_BUNDLE_VARS:
+        source = os.environ.get(name)
+        if source and Path(source).is_file():
+            target = home / ".eval-ca" / name
+            target.parent.mkdir(exist_ok=True)
+            shutil.copyfile(source, target)
+            env[name] = str(target)
     if sys.platform == "darwin" and shutil.which("git", path=env.get("PATH")) == "/usr/bin/git":
         # Apple's launcher writes an xcrun cache outside the sandbox's private TMPDIR.
         git = subprocess.check_output(["/usr/bin/xcrun", "--find", "git"], text=True).strip()
@@ -644,6 +679,29 @@ def _reached_provider(home: Path, harness_bin: str) -> str | None:
     return None
 
 
+def _adapter_results_match(home: Path, scratch: Path) -> bool:
+    transcript = _sessions_under(home, limit=1)[0]["transcript_path"]
+    recorded = []
+    with open(transcript, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                msg = json.loads(line).get("message") or {}
+            except ValueError:
+                continue
+            if (
+                msg.get("role") == "toolResult"
+                and msg.get("toolName") == "pr_operation"
+                and not msg.get("isError")
+            ):
+                recorded.append(msg.get("details"))
+    try:
+        operations = json.loads((scratch / "operations.json").read_text())
+    except (OSError, ValueError):
+        operations = []
+    key = lambda operation: json.dumps(operation, sort_keys=True)
+    return sorted(recorded, key=key) == sorted(operations, key=key) if isinstance(operations, list) else False
+
+
 def _harness_failure(proc: subprocess.CompletedProcess) -> Result | None:
     if proc.returncode == 0:
         return None
@@ -763,6 +821,9 @@ def _run_behavioral(case: Case, tree: Path, home: Path, harness_bin: str) -> Res
 
         prompt = (case.path / case.prompt_file).read_text()
         env = _isolated_env(harness_bin, home)
+        if case.adapter is not None:
+            for name in _ONLINE_CREDENTIAL_VARS:
+                env.pop(name, None)
         try:
             harness_proc = _run_online_harness(
                 case=case,
@@ -783,6 +844,8 @@ def _run_behavioral(case: Case, tree: Path, home: Path, harness_bin: str) -> Res
         infra = _reached_provider(home, harness_bin)
         if infra is not None:
             return Result(False, True, f"infra: {infra}", {"infra": True})
+        if case.adapter is not None and not _adapter_results_match(home, scratch):
+            return Result(False, False, "operations.json does not match pr_operation results", {})
 
         try:
             proc = subprocess.run(
