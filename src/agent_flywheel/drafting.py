@@ -647,7 +647,7 @@ def publish_to_main(repo: Path, head_sha: str) -> None:
 
 
 def run_attempt(
-    fly, conn, *, case_id: str | None = None, progress: DraftProgress | None = None,
+    fly, conn, *, case_id: str | None = None, progress: DraftProgress | None = None, evaluate_only: bool = False,
 ) -> dict | None:
     progress = progress or DraftProgress(None)
     progress.stage("Preparing isolated checkout")
@@ -663,7 +663,7 @@ def run_attempt(
                 progress.stage("Finished", "Another draft is already running")
                 return None
             store.recover_running_attempts(conn)
-            result = _run_attempt_unlocked(fly, conn, case_id=case_id, progress=progress)
+            result = _run_attempt_unlocked(fly, conn, case_id=case_id, progress=progress, evaluate_only=evaluate_only)
         if result is None:
             progress.stage("Finished", "No eligible candidate cases")
         else:
@@ -678,12 +678,9 @@ def run_attempt(
 
 
 def _run_attempt_unlocked(
-    fly, conn, *, case_id: str | None = None, progress: DraftProgress | None = None,
+    fly, conn, *, case_id: str | None, progress: DraftProgress, evaluate_only: bool,
 ) -> dict | None:
-    """One full attempt: lease, draft, preflight, prove, publish. Returns a
-    summary dict, or None if nothing was eligible to lease.
-    """
-    progress = progress or DraftProgress(None)
+    capture_memory = fly.repair_memory or evaluate_only
     evals_root = Path(fly.host.evals_root).resolve()
     repo = _repo_root(evals_root)
     _run(["git", "-C", str(repo), "fetch", "origin", "main"], check=True)
@@ -699,11 +696,12 @@ def _run_attempt_unlocked(
     leased = store.lease_candidate(
         conn,
         model=getattr(fly.runner, "model_id", "injected") or "omp-configured",
-        prompt_version=f"{PROMPT_VERSION}+repair-memory" if fly.repair_memory else PROMPT_VERSION,
+        prompt_version=f"{PROMPT_VERSION}+repair-memory" if capture_memory else PROMPT_VERSION,
         base_sha=base_sha,
         branch_name=branch_name,
         worktree_path=str(worktree),
         case_id=case_id,
+        evaluate_only=evaluate_only,
     )
     if leased is None:
         return None
@@ -727,10 +725,12 @@ def _run_attempt_unlocked(
         case_row = conn.execute("SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
         evals_rel = str(evals_root.relative_to(repo))
         evals_path = worktree / evals_rel
-        holdout, catalog = repair_memory.load_catalog(worktree, evals_rel) if fly.repair_memory else (set(), [])
+        holdout, catalog = set(), []
+        if capture_memory:
+            holdout, catalog = repair_memory.load_catalog(worktree, evals_rel, include_examples=fly.repair_memory)
         if case_id in holdout:
-            return blocked("holdout cases cannot be drafted with repair memory enabled")
-        if fly.repair_memory:
+            return blocked("holdout cases cannot be drafted while recording repair evidence")
+        if capture_memory:
             if "\n" in evals_rel or "\r" in evals_rel:
                 return fail("repair memory cannot hide paths in an evaluation root containing a line break")
             prefix = re.sub(r"([\\*?\[\]])", r"\\\1", evals_rel + "/") if evals_rel != "." else ""
@@ -783,7 +783,7 @@ def _run_attempt_unlocked(
             attempt_dir=attempt_dir,
             prompt=build_fix_prompt(
                 conn, case_row, host=fly.host, evals_rel=evals_rel,
-                memory_enabled=fly.repair_memory, examples=examples,
+                memory_enabled=capture_memory, examples=examples,
             ),
             label="fix",
             outcomes=("patch", "coverage_only", "blocked"),
@@ -802,22 +802,38 @@ def _run_attempt_unlocked(
             return blocked(result["rationale"] or "drafter declared blocked", json.dumps(result))
 
         head_sha = commit_worktree(worktree, case_id=case_id, rationale=result.get("rationale", ""))
+        if evaluate_only:
+            committed = _run(
+                ["git", "-C", str(worktree), "diff", "--name-only", "--no-renames", "--ignore-submodules=none",
+                 "-z", base_sha, head_sha],
+                check=True,
+            ).stdout
+            declared = set(result["case_paths"]) | set(result["fix_paths"])
+            mismatched = (set(committed.split("\0")) - {""}) ^ declared
+            if mismatched:
+                return fail(f"committed paths do not match the draft: {sorted(mismatched)}")
+
+        def save_patch(name: str, paths: list[str]) -> str:
+            path = attempt_dir / name
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+                subprocess.run(
+                    ["git", "--literal-pathspecs", "-C", str(worktree), "diff",
+                     "--binary", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+                     "--ignore-submodules=none", "--submodule=short", "--no-color",
+                     base_sha, head_sha, "--", *paths],
+                    stdout=output, stderr=subprocess.PIPE, check=True,
+                )
+            return str(path.relative_to(DEFAULT_STATE))
+
         memory = None
-        if fly.repair_memory and result["outcome"] == "patch":
+        if capture_memory and result["outcome"] == "patch":
             prediction = fix.get("prediction")
             if not isinstance(prediction, str) or not prediction.strip() or len(prediction) > 500:
                 return fail("repair memory requires a nonempty prediction of at most 500 characters")
-            patch_path = attempt_dir / "fix.patch"
-            with os.fdopen(os.open(patch_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
-                subprocess.run(
-                    ["git", "--literal-pathspecs", "-C", str(worktree), "diff",
-                     "--binary", "--no-ext-diff", "--no-textconv", base_sha, head_sha, "--", *result["fix_paths"]],
-                    stdout=output, stderr=subprocess.PIPE, check=True,
-                )
             memory = result["repair_memory"] = {
                 "repo": str(repo),
                 "prediction": prediction.strip(),
-                "patch": str(patch_path.relative_to(DEFAULT_STATE)),
+                "patch": save_patch("fix.patch", result["fix_paths"]),
                 "examples": [entry["id"] for entry in examples],
             }
             store.save_running_attempt_result(conn, attempt_id, head_sha=head_sha, result_json=json.dumps(result))
@@ -856,7 +872,8 @@ def _run_attempt_unlocked(
         record_candidate = head_sha
 
         def needs_revision(error: str, rows: list[dict], *, base: str, candidate: str) -> dict:
-            evals.record_results(conn, evals_root, rows, base=base, candidate=candidate)
+            if not evaluate_only:
+                evals.record_results(conn, evals_root, rows, base=base, candidate=candidate)
             store.complete_attempt(
                 conn, attempt_id, status="needs_revision", outcome=result["outcome"],
                 head_sha=head_sha, result_json=json.dumps(result), error=error,
@@ -907,6 +924,19 @@ def _run_attempt_unlocked(
             return needs_revision(
                 f"verdict={verdict}", [own_row], base=record_base, candidate=record_candidate
             )
+
+        if evaluate_only:
+            result["evaluation"] = {
+                "base": record_base,
+                "candidate": record_candidate,
+                "verdict": verdict,
+                "case_patch": save_patch("case.patch", result["case_paths"]),
+            }
+            store.complete_attempt(
+                conn, attempt_id, status="evaluated", outcome=result["outcome"],
+                head_sha=head_sha, result_json=json.dumps(result),
+            )
+            return {"attempt_id": attempt_id, "case_id": case_id, "status": "evaluated", "verdict": verdict}
 
         progress.stage("Publishing")
         publish_to_main(repo, head_sha)

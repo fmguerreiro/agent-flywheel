@@ -14,7 +14,7 @@ _FIELDS = {"id", "attempt_id", "target_case", "evidence_case", "evidence", "inpu
 _MAX_EXAMPLES = 3
 
 
-def load_catalog(worktree: Path, evals_rel: str) -> tuple[set[str], list[dict]]:
+def load_catalog(worktree: Path, evals_rel: str, *, include_examples: bool = True) -> tuple[set[str], list[dict]]:
     root = Path(evals_rel)
 
     def git(*args: str) -> str:
@@ -30,6 +30,8 @@ def load_catalog(worktree: Path, evals_rel: str) -> tuple[set[str], list[dict]]:
         for case in sources
     ):
         raise ValueError("invalid holdout case IDs in suites.toml")
+    if not include_examples:
+        return set(sources), []
     catalog_path = str(root / CATALOG)
     evidence_root = str(root / EVIDENCE_DIR)
     entries = git("--literal-pathspecs", "ls-tree", "-r", "-z", "HEAD", "--", catalog_path, evidence_root)
@@ -61,7 +63,8 @@ def select_examples(conn, *, repo: Path, case_id: str, holdout: set[str], catalo
         if entry["target_case"] != case_id or case_id in holdout or entry["evidence_case"] in holdout:
             continue
         attempt = conn.execute(
-            "SELECT case_id, result_json FROM draft_attempts WHERE id = ? AND status IN ('fixed', 'needs_revision')",
+            "SELECT case_id, result_json FROM draft_attempts WHERE id = ? "
+            "AND status IN ('fixed', 'needs_revision', 'evaluated')",
             (entry["attempt_id"],),
         ).fetchone()
         if attempt is None or attempt["case_id"] in holdout:

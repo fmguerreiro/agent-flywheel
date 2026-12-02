@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 DEFAULT_HOME = Path(os.environ.get("AGENT_FLYWHEEL_HOME", "~/.local/share/agent-flywheel")).expanduser()
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA = (
     """
@@ -183,6 +183,7 @@ def _migrate(conn) -> None:
         )
         for statement in _SCHEMA[4:]:
             conn.execute(statement)
+        conn.execute("ALTER TABLE draft_attempts ADD COLUMN evaluate_only INTEGER NOT NULL DEFAULT 0")
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     except Exception:
         conn.rollback()
@@ -705,17 +706,20 @@ def recover_running_attempts(conn) -> None:
     conn.commit()
 
 
-def lease_candidate(conn, *, model, prompt_version, base_sha, branch_name, worktree_path, case_id=None):
+def lease_candidate(
+    conn, *, model, prompt_version, base_sha, branch_name, worktree_path, case_id=None, evaluate_only=False,
+):
     """Atomically select an eligible candidate and open a `running` attempt
     for it, so the 15-minute LaunchAgent and a manual `--case` invocation can
     never draft the same case twice. Returns `(attempt_id, case_id)`, or
     `None` if nothing is eligible (or, for an explicit `case_id`, if it isn't
     a candidate or already has a running attempt).
 
-    Omitting `case_id` only considers cases whose latest attempt - if any -
-    isn't `running`/`needs_revision`/`blocked`, and whose `failed` backoff (if
-    any) has elapsed; `draft-retry` passes `case_id` to bypass that history.
+    Require explicit selection after an evaluate-only attempt so unattended
+    drafting cannot publish the case. Explicit selection bypasses retry backoff.
     """
+    if evaluate_only and not case_id:
+        raise ValueError("evaluate-only requires an explicit case")
     with immediate_transaction(conn):
         if case_id is not None:
             row = conn.execute(
@@ -734,11 +738,12 @@ def lease_candidate(conn, *, model, prompt_version, base_sha, branch_name, workt
                 SELECT c.id
                 FROM cases c
                 LEFT JOIN (
-                    SELECT case_id, status, retry_after,
-                           ROW_NUMBER() OVER (PARTITION BY case_id ORDER BY created_at DESC) AS rn
+                    SELECT case_id, status, retry_after, evaluate_only,
+                           ROW_NUMBER() OVER (PARTITION BY case_id ORDER BY rowid DESC) AS rn
                     FROM draft_attempts
                 ) latest ON latest.case_id = c.id AND latest.rn = 1
                 WHERE c.status = 'candidate'
+                  AND COALESCE(latest.evaluate_only, 0) = 0
                   AND (latest.status IS NULL OR latest.status NOT IN ('running', 'needs_revision', 'blocked'))
                   AND (
                       latest.status IS NULL OR latest.status != 'failed'
@@ -753,17 +758,19 @@ def lease_candidate(conn, *, model, prompt_version, base_sha, branch_name, workt
 
         case_id = row["id"]
         retry_count = conn.execute(
-            "SELECT COALESCE(MAX(retry_count), 0) FROM draft_attempts WHERE case_id = ?",
-            (case_id,),
+            "SELECT COALESCE(MAX(retry_count), 0) FROM draft_attempts WHERE case_id = ? AND evaluate_only = ?",
+            (case_id, evaluate_only),
         ).fetchone()[0]
         attempt_id = _new_id()
         conn.execute(
             """
             INSERT INTO draft_attempts
-                (id, case_id, status, base_sha, branch_name, worktree_path, model, prompt_version, retry_count)
-            VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?)
+                (id, case_id, status, base_sha, branch_name, worktree_path, model, prompt_version, retry_count,
+                 evaluate_only)
+            VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)
             """,
-            (attempt_id, case_id, base_sha, branch_name, worktree_path, model, prompt_version, retry_count),
+            (attempt_id, case_id, base_sha, branch_name, worktree_path, model, prompt_version, retry_count,
+             evaluate_only),
         )
         return attempt_id, case_id
 

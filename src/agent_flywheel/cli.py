@@ -496,11 +496,15 @@ def cmd_draft(fly, args) -> int:
         conn = store.connect(fly.db_path)
         attempted = 0
         while True:
-            result = drafting.run_attempt(fly, conn, case_id=args.case, progress=progress)
+            result = drafting.run_attempt(
+                fly, conn, case_id=args.case, progress=progress, evaluate_only=args.evaluate_only,
+            )
             if result is None:
                 break
             attempted += 1
             suffix = f" ({result['error']})" if result.get("error") else ""
+            if args.evaluate_only:
+                suffix += f" (attempt {result['attempt_id']})"
             print(f"{result['case_id']}: {result['status']}{suffix}")
             if args.case is not None:
                 break
@@ -628,6 +632,9 @@ def build_parser() -> argparse.ArgumentParser:
         "draft", help="draft a fix + eval case for a candidate, prove it, and publish on a fixed verdict"
     )
     p_draft.add_argument("--case", default=None, help="draft this one case id, bypassing automatic eligibility history")
+    p_draft.add_argument(
+        "--evaluate-only", action="store_true", help="save review evidence without publishing; requires --case",
+    )
     p_draft.add_argument("--repo", default=None)
     p_draft.add_argument("--progress-file", help="atomically replace this private JSON stage/activity snapshot")
     p_draft.set_defaults(func=cmd_draft)
@@ -647,6 +654,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "evaluate_only", False) and not args.case:
+        parser.error("--evaluate-only requires --case")
     try:
         fly = config.build(repo=getattr(args, "repo", None))
     except (OSError, ValueError) as exc:

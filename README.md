@@ -179,7 +179,19 @@ Repair memory is off by default. To enable it, add this to `$AGENT_FLYWHEEL_HOME
 enabled = true
 ```
 
-Run `agent-flywheel draft` as usual. Flywheel saves the proposed patch and the drafter's prediction before evaluation, then records observed verdicts in the same attempt. The draft result gives you the `attempt_id`; the attempt's `result_json` in `flywheel.sqlite` links to `fix.patch` under `$AGENT_FLYWHEEL_STATE/drafts/`. Rejected patches remain available for review and do not activate the case.
+With repair memory enabled, `agent-flywheel draft` saves each proposed repair patch and the drafter's prediction before evaluation, then records observed verdicts in the same attempt. Rejected patches remain available for review and do not activate the case.
+
+To collect the same evidence without publishing the repair, run:
+
+```sh
+agent-flywheel draft --case CASE_ID --evaluate-only
+```
+
+This runs the normal evaluation checks but never pushes the repair, activates a case, or updates the shared evaluation history. A passing attempt is listed as `evaluated`; a rejected one is listed as `needs_revision`. The command prints the attempt ID. Its `result_json` in `flywheel.sqlite` links to `fix.patch` under `$AGENT_FLYWHEEL_STATE/drafts/` for repair patches. Evidence is saved even when example reuse is disabled.
+
+Both passing repair and coverage-only attempts save a `case.patch` with the evaluation case. To replay a repair after its checkout is removed, apply both `case.patch` and `fix.patch` to the recorded base. For coverage-only attempts, use the case from `case.patch` to evaluate the recorded pair of historical revisions.
+
+Once an evaluate-only attempt starts, unattended drafting skips that case, even if the attempt is interrupted. Run the same command to evaluate it again. To explicitly authorize a fresh draft that can publish, run `agent-flywheel draft --case CASE_ID` without `--evaluate-only`.
 
 To reuse an observation, check it against a reviewed fixture or behavioral replay. Save that evidence under `repair-evidence/<evidence_case>/` beside the target repository's `suites.toml`. In the same directory as `suites.toml`, add a labeled example to `repair-memory.toml`. Use the attempt ID returned by `draft` and the evidence file's path relative to `suites.toml`:
 
@@ -196,7 +208,7 @@ expected = "Include the heading in the summary"
 
 Commit the examples and evidence to the target repository's `main`. Drafts cannot edit the catalog, evidence, or `suites.toml`, even with memory disabled. Flywheel checks that the evidence file is tracked at the revision it reads and the source attempt completed evaluation in the same checkout. The human review, not a structural verdict, establishes the behavior label. You can name a related `target_case` to reuse an example; Flywheel prefers examples from the same case and adds at most three to the fix prompt. It does not add them to the verifier prompt. The existing acceptance verdict and publication checks still apply.
 
-When memory is enabled, the catalog, evidence directory, and listed holdout case directories are omitted from the draft checkout. Examples tied to holdout cases are excluded from the fix prompt. The local sandbox does not isolate reads elsewhere on the host. For an independent evaluation, keep hidden fixtures and results on a separate evaluator the drafter cannot read; do not commit them to its repository or enter them in the catalog.
+When recording repair evidence, the catalog, evidence directory, and listed holdout case directories are omitted from the draft checkout. Examples tied to holdout cases are excluded from the fix prompt. The local sandbox does not isolate reads elsewhere on the host. For an independent evaluation, keep hidden fixtures and results on a separate evaluator the drafter cannot read; do not commit them to its repository or enter them in the catalog.
 
 ## The four seams
 

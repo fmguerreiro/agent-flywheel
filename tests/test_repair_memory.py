@@ -4,10 +4,11 @@ import sys
 import subprocess
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
-from agent_flywheel import config, drafting, evals, repair_memory, store
+from agent_flywheel import cli, config, drafting, evals, repair_memory, store
 from test_drafting import fly_for
 
 
@@ -59,7 +60,11 @@ def test_catalog_requires_exact_tracked_review_artifacts(tmp_path, evals_rel):
 
 
 @pytest.mark.skipif(shutil.which("sandbox-exec") is None, reason="autonomous structural evaluation needs sandbox-exec")
-def test_reviewed_memory_from_rejected_repair(tmp_path, monkeypatch):
+@pytest.mark.parametrize("evaluate_only, first_outcome", [
+    (False, "same-fail"), (True, "same-fail"), (True, "fixed"), (True, "coverage"),
+    (True, "hook"),
+])
+def test_reviewed_memory_from_unpublished_repair(tmp_path, monkeypatch, capsys, evaluate_only, first_outcome):
     repo = tmp_path / "repo"
     repo.mkdir()
     origin = tmp_path / "origin"
@@ -85,6 +90,27 @@ def test_reviewed_memory_from_rejected_repair(tmp_path, monkeypatch):
     (repo / "rule.txt").write_text("broken\n")
     git(repo, "add", ".")
     git(repo, "commit", "-m", "seed")
+    seed = git(repo, "rev-parse", "HEAD")
+    if first_outcome == "coverage":
+        (repo / "rule.txt").write_text("repaired\n")
+        git(repo, "commit", "-am", "fix heading rule")
+    elif evaluate_only:
+        (root / "repair-memory.toml").write_text("invalid = [")
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "add invalid example catalog")
+    git(repo, "config", "diff.noprefix", "true")
+    if first_outcome == "hook":
+        git(repo, "config", "diff.ignoreSubmodules", "all")
+        hooks = tmp_path / "hooks"
+        hooks.mkdir()
+        hook = hooks / "pre-commit"
+        hook.write_text(
+            "#!/bin/sh\n"
+            "grep -qx repaired rule.txt || exit 0\n"
+            'git update-index --add --cacheinfo "160000,$(git rev-parse HEAD),extra"\n'
+        )
+        hook.chmod(0o700)
+        git(repo, "config", "core.hooksPath", str(hooks))
     git(repo, "push", "origin", "main")
 
     case = f"{evals_rel}/cases/repair"
@@ -106,9 +132,13 @@ def test_reviewed_memory_from_rejected_repair(tmp_path, monkeypatch):
             if label == "prompt-verifier":
                 files = {f"{case}/{name}": text for name, text in case_files.items()}
                 response = dict(outcome="case", case_kind="structural", case_paths=list(files))
+            elif first_outcome == "coverage":
+                files = {}
+                response = dict(outcome="coverage_only", coverage_paths=["rule.txt"])
             else:
                 assert (cwd / case / "case.toml").is_file()
-                files = {"rule.txt": "repaired\n" if "Report the heading" in prompt else "still broken\n"}
+                repaired = (first_outcome in ("fixed", "hook") and len(prompts) == 2) or "Report the heading" in prompt
+                files = {"rule.txt": "repaired\n" if repaired else "still broken\n"}
                 response = dict(outcome="patch", fix_paths=list(files), prediction="The rule will catch short headings.")
             script = (
                 "from pathlib import Path\n"
@@ -127,11 +157,13 @@ def test_reviewed_memory_from_rejected_repair(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("AGENT_FLYWHEEL_HOME", str(home))
     (home / "flywheel.toml").write_text('[repair_memory]\nenabled = true\n')
-    fly = replace(fly_for(root), runner=Runner(), repair_memory=config.build(repo=str(repo)).repair_memory)
-    db = tmp_path / "db/state.sqlite"
+    fly = replace(fly_for(root), home=home, runner=Runner(), repair_memory=config.build(repo=str(repo)).repair_memory)
+    db = fly.db_path
     compare = evals.compare
 
     def observe(*args, **kwargs):
+        if first_outcome == "coverage":
+            return compare(*args, **kwargs)
         with closing(store.connect_readonly(db)) as reader:
             row = store.attempts(reader, status="running")[0]
             memory = json.loads(row["result_json"])["repair_memory"]
@@ -145,12 +177,57 @@ def test_reviewed_memory_from_rejected_repair(tmp_path, monkeypatch):
             conn, signal_ids=[], fingerprint="heading-rule", component="rules",
             severity="high", diagnosis="Short headings are missed", case_id="repair",
         )
-        first = drafting.run_attempt(fly, conn, case_id="repair")
-        assert first["status"] == "needs_revision", first
-        source = first["attempt_id"]
+        if evaluate_only:
+            main = git(origin, "rev-parse", "main")
+            monkeypatch.setattr(cli.config, "build", lambda **_: replace(fly, repair_memory=False))
+            assert cli.main(["draft", "--case", "repair", "--evaluate-only"]) == 0
+            attempt = store.attempts(conn, case_id="repair")[0]
+            source = attempt["id"]
+            assert source in capsys.readouterr().out
+            if first_outcome == "hook":
+                assert attempt["status"] == "failed"
+                assert "extra" in attempt["error"]
+                assert git(origin, "rev-parse", "main") == main
+                return
+            assert attempt["status"] == ("needs_revision" if first_outcome == "same-fail" else "evaluated")
+            assert git(origin, "rev-parse", "main") == main
+            assert not store.case_eval_runs(conn, "repair")
+            assert drafting.run_attempt(fly, conn) is None
+            if first_outcome in ("fixed", "coverage"):
+                result = json.loads(attempt["result_json"])
+                evidence = result["evaluation"]
+                assert not Path(attempt["worktree_path"]).exists()
+                replay = tmp_path / "replay"
+                git(tmp_path, "clone", "--no-local", str(origin), str(replay))
+                patches = [state / evidence["case_patch"]]
+                if first_outcome == "fixed":
+                    patches.append(state / result["repair_memory"]["patch"])
+                git(replay, "apply", "--index", *(str(patch) for patch in patches))
+                git(replay, "-c", "user.name=Flywheel tests", "-c", "user.email=flywheel@example.test",
+                    "commit", "-m", "reconstruct evaluated draft")
+                reconstructed = git(replay, "rev-parse", "HEAD")
+                replay_root = replay / evals_rel
+                historical = first_outcome == "coverage"
+                assert evidence["base"] == (seed if historical else main)
+                assert evidence["candidate"] == (main if historical else attempt["head_sha"])
+                rows = compare(
+                    replay_root, host=fly_for(replay_root).host, suite="all", case_id="repair",
+                    base=evidence["base"], candidate=main if historical else reconstructed,
+                    case_source=reconstructed if historical else None, autonomous=True,
+                )
+                assert rows[0]["verdict"] == evidence["verdict"] == "fixed"
+                if historical:
+                    assert store.cases(conn, status="candidate")[0]["id"] == "repair"
+                    return
+        else:
+            first = drafting.run_attempt(fly, conn, case_id="repair")
+            assert first["status"] == "needs_revision", first
+            source = first["attempt_id"]
         previous = json.loads(store.attempts(conn, case_id="repair")[0]["result_json"])["repair_memory"]
-        assert previous["observations"] == [{"id": "repair", "kind": "structural", "verdict": "same-fail"}]
-        assert "still broken" in (state / previous["patch"]).read_text()
+        verdict = first_outcome
+        assert previous["observations"] == [{"id": "repair", "kind": "structural", "verdict": verdict}]
+        expected_patch = "+repaired" if verdict == "fixed" else "+still broken"
+        assert expected_patch in (state / previous["patch"]).read_text()
         assert not store.case_eval_runs(conn, "private-check")
         assert store.cases(conn, status="candidate")[0]["id"] == "repair"
 
@@ -190,10 +267,10 @@ def test_reviewed_examples_wait_for_attempt_completion(tmp_path):
         )
         catalog = []
 
-        def lease(attempt_name):
+        def lease(attempt_name, **mode):
             attempt, _ = store.lease_candidate(
                 writer, case_id=case_id, model="test", prompt_version="v1", base_sha="base",
-                branch_name=attempt_name, worktree_path=str(tmp_path),
+                branch_name=attempt_name, worktree_path=str(tmp_path), **mode,
             )
             catalog.append(dict(attempt_id=attempt, target_case=case_id, evidence_case=case_id))
             return attempt
@@ -203,8 +280,11 @@ def test_reviewed_examples_wait_for_attempt_completion(tmp_path):
                 reader, repo=tmp_path, case_id=case_id, holdout=set(), catalog=catalog,
             )
 
+        previous = lease("ordinary")
+        store.recover_running_attempts(writer)
+        writer.execute("UPDATE draft_attempts SET created_at = '2099-01-01T00:00:00Z' WHERE id = ?", (previous,))
         record = {"repo": str(tmp_path), "prediction": "The heading will be reported."}
-        interrupted = lease("interrupted")
+        interrupted = lease("interrupted", evaluate_only=True)
         store.save_running_attempt_result(writer, interrupted, head_sha="head",
                                           result_json=json.dumps({"repair_memory": record}))
         assert read_examples() == []
@@ -217,6 +297,11 @@ def test_reviewed_examples_wait_for_attempt_completion(tmp_path):
         with pytest.raises(RuntimeError, match="inactive draft attempt"):
             store.save_running_attempt_result(writer, interrupted, head_sha="head", result_json=payload)
         assert read_examples() == []
+        with closing(store.connect(db)) as scheduler:
+            assert store.lease_candidate(
+                scheduler, model="test", prompt_version="v1", base_sha="base",
+                branch_name="scheduled", worktree_path=str(tmp_path),
+            ) is None
 
         completed = lease("completed")
         store.save_running_attempt_result(writer, completed, head_sha="head", result_json=payload)
