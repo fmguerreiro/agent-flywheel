@@ -399,11 +399,13 @@ def _run_structural(
         )
     except subprocess.TimeoutExpired:
         return Result(
-            False, False, f"command timed out after {CASE_TIMEOUT}s", {"guarded": False}
+            False, False, f"command timed out after {CASE_TIMEOUT}s", {"guarded": False, "check_error": True}
         )
     positive_ok = proc.returncode == 0
     detail = "ok" if positive_ok else (proc.stdout + proc.stderr).strip()[:500]
     metrics = {"returncode": proc.returncode}
+    if proc.returncode < 0 or proc.returncode in {126, 127}:
+        metrics["check_error"] = True
 
     negative_dirs = [case.path / "negative"]
     negative_dirs.extend(sorted(case.path.glob("negative-*")))
@@ -434,6 +436,8 @@ def _run_structural(
             timed_out.append(negative_dir.name)
             continue
         returncodes[negative_dir.name] = neg_proc.returncode
+        if neg_proc.returncode < 0 or neg_proc.returncode in {126, 127}:
+            metrics["check_error"] = True
         if neg_proc.returncode == 0:
             uncaught.append(negative_dir.name)
 
@@ -441,6 +445,7 @@ def _run_structural(
         metrics["negative_returncode"] = next(iter(returncodes.values()))
     metrics["negative_returncodes"] = returncodes
     if timed_out:
+        metrics["check_error"] = True
         return Result(
             False,
             False,
@@ -983,6 +988,7 @@ def _verdict(case: Case, base: Result, candidate: Result) -> dict:
         "verdict": verdict,
         "guarded": candidate.metrics.get("guarded"),
         "negative_controls": len(candidate.metrics.get("negative_returncodes", {})),
+        **({"check_error": True} if base.metrics.get("check_error") or candidate.metrics.get("check_error") else {}),
     }
 
 

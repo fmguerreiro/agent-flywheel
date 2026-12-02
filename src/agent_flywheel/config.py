@@ -186,6 +186,9 @@ def build(*, repo: str | None = None, quiet: bool = False) -> Flywheel:
             f"agent-flywheel: no {home / CONFIG_NAME}, assuming the dotfiles host at {DEFAULT_REPO}",
             file=sys.stderr,
         )
+    memory = data.get("repair_memory", {})
+    if not isinstance(memory, dict) or not isinstance(memory.get("enabled", False), bool):
+        raise ValueError("repair_memory.enabled must be a boolean")
     return Flywheel(
         host=_build_host(data, repo_override=repo),
         runner=_build_runner(data),
@@ -194,4 +197,5 @@ def build(*, repo: str | None = None, quiet: bool = False) -> Flywheel:
         home=home,
         state=_state(),
         online_harnesses=_build_online_harnesses(data),
+        repair_memory=memory.get("enabled", False),
     )

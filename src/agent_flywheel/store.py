@@ -768,6 +768,19 @@ def lease_candidate(conn, *, model, prompt_version, base_sha, branch_name, workt
         return attempt_id, case_id
 
 
+def save_running_attempt_result(conn, attempt_id, *, head_sha, result_json) -> None:
+    updated = conn.execute(
+        """
+        UPDATE draft_attempts SET head_sha = ?, result_json = ?
+        WHERE id = ? AND status = 'running'
+        """,
+        (head_sha, result_json, attempt_id),
+    )
+    if updated.rowcount != 1:
+        raise RuntimeError("cannot record evidence for an inactive draft attempt")
+    conn.commit()
+
+
 def complete_attempt(conn, attempt_id, *, status, outcome=None, head_sha=None, result_json=None, error=None) -> None:
     conn.execute(
         """

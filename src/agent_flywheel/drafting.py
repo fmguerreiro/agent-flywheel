@@ -25,7 +25,7 @@ from pathlib import Path
 
 import tomllib
 
-from . import store
+from . import repair_memory, store
 
 # Distinct from store.DEFAULT_HOME (~/.local/share/agent-flywheel, the
 # durable sqlite DB): drafts/ holds transient worktrees, prompts, and
@@ -230,10 +230,10 @@ def build_verifier_prompt(conn, case_row, *, host, evals_root: Path, evals_rel: 
     """).strip()
 
 
-def build_fix_prompt(conn, case_row, *, host, evals_rel: str) -> str:
+def build_fix_prompt(conn, case_row, *, host, evals_rel: str, memory_enabled=False, examples=()) -> str:
     case_dir = f"{evals_rel}/cases/{case_row['id']}"
 
-    return textwrap.dedent(f"""
+    prompt = textwrap.dedent(f"""
         You are drafting the fix for one flywheel candidate case.
         {_block(host.describe())}
 
@@ -286,6 +286,13 @@ def build_fix_prompt(conn, case_row, *, host, evals_rel: str) -> str:
           already carry the fix, each of which must exist in the tree you
           were given. These are not edits and belong in no other list.
     """).strip()
+    if memory_enabled:
+        prompt += repair_memory.format_examples(examples)
+        prompt += (
+            "\n\nFor outcome patch, also include prediction in your JSON: one sentence, "
+            "at most 500 characters, saying what behavior you expect the fix to change."
+        )
+    return prompt
 
 
 def run_drafter(
@@ -427,9 +434,10 @@ def _changed_paths(worktree: Path) -> list[str]:
     # not its contents - which then never matches a drafter's per-file
     # declarations for a case it just created from nothing.
     out = _run(
-        ["git", "-C", str(worktree), "status", "--porcelain", "--untracked-files=all"], check=True
+        ["git", "-C", str(worktree), "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"],
+        check=True,
     ).stdout
-    return [line[3:] for line in out.splitlines() if line]
+    return [entry[3:] for entry in out.split("\0") if entry]
 
 
 def _escapes(worktree: Path, path: str, root: Path) -> bool:
@@ -511,11 +519,18 @@ def preflight_fix(*, worktree: Path, evals_rel: str, case_id: str, result: dict)
 
     root = worktree.resolve()
     case_root = (worktree / evals_rel / "cases" / case_id).resolve()
+    protected = [
+        str(Path(evals_rel) / name).casefold()
+        for name in (repair_memory.CATALOG, repair_memory.EVIDENCE_DIR, repair_memory.SUITES)
+    ]
     for path in changed:
         if _escapes(worktree, path, root):
             return f"changed path escapes worktree or is a symlink: {path}"
         if (worktree / path).resolve().is_relative_to(case_root):
             return f"fix must not touch the eval case that judges it: {path}"
+        folded = path.casefold()
+        if any(folded == reserved or folded.startswith(reserved + "/") for reserved in protected):
+            return f"fix must not edit human-reviewed evaluation inputs: {path}"
 
     if result["outcome"] == "coverage_only":
         if set(result.get("fix_paths", [])):
@@ -684,7 +699,7 @@ def _run_attempt_unlocked(
     leased = store.lease_candidate(
         conn,
         model=getattr(fly.runner, "model_id", "injected") or "omp-configured",
-        prompt_version=PROMPT_VERSION,
+        prompt_version=f"{PROMPT_VERSION}+repair-memory" if fly.repair_memory else PROMPT_VERSION,
         base_sha=base_sha,
         branch_name=branch_name,
         worktree_path=str(worktree),
@@ -711,6 +726,23 @@ def _run_attempt_unlocked(
 
         case_row = conn.execute("SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
         evals_rel = str(evals_root.relative_to(repo))
+        evals_path = worktree / evals_rel
+        holdout, catalog = repair_memory.load_catalog(worktree, evals_rel) if fly.repair_memory else (set(), [])
+        if case_id in holdout:
+            return blocked("holdout cases cannot be drafted with repair memory enabled")
+        if fly.repair_memory:
+            if "\n" in evals_rel or "\r" in evals_rel:
+                return fail("repair memory cannot hide paths in an evaluation root containing a line break")
+            prefix = re.sub(r"([\\*?\[\]])", r"\\\1", evals_rel + "/") if evals_rel != "." else ""
+            excludes = [
+                f"!/{prefix}{repair_memory.CATALOG}",
+                f"!/{prefix}{repair_memory.EVIDENCE_DIR}/",
+                *(f"!/{prefix}cases/{case}/" for case in sorted(holdout)),
+            ]
+            _run(
+                ["git", "-C", str(worktree), "sparse-checkout", "set", "--no-cone", "--stdin"],
+                input="\n".join(["/*", *excludes, ""]), check=True,
+            )
 
         # Case first, so the fix it accepts cannot exist in the tree or the
         # prompt that authors it; preflight_fix then refuses to let the fix
@@ -721,7 +753,7 @@ def _run_attempt_unlocked(
             worktree=worktree,
             attempt_dir=attempt_dir,
             prompt=build_verifier_prompt(
-                conn, case_row, host=fly.host, evals_root=evals_root, evals_rel=evals_rel
+                conn, case_row, host=fly.host, evals_root=evals_path, evals_rel=evals_rel
             ),
             label="verifier",
             outcomes=("case", "blocked"),
@@ -740,13 +772,19 @@ def _run_attempt_unlocked(
             return blocked(result["rationale"] or "verifier declared blocked", json.dumps(result))
 
         commit_case(worktree, case_id=case_id)
+        examples = repair_memory.select_examples(
+            conn, repo=repo, case_id=case_id, holdout=holdout, catalog=catalog,
+        )
 
         progress.stage("Drafting instruction change")
         fix, error = _drafter_call(
             fly=fly,
             worktree=worktree,
             attempt_dir=attempt_dir,
-            prompt=build_fix_prompt(conn, case_row, host=fly.host, evals_rel=evals_rel),
+            prompt=build_fix_prompt(
+                conn, case_row, host=fly.host, evals_rel=evals_rel,
+                memory_enabled=fly.repair_memory, examples=examples,
+            ),
             label="fix",
             outcomes=("patch", "coverage_only", "blocked"),
             progress=progress,
@@ -764,6 +802,25 @@ def _run_attempt_unlocked(
             return blocked(result["rationale"] or "drafter declared blocked", json.dumps(result))
 
         head_sha = commit_worktree(worktree, case_id=case_id, rationale=result.get("rationale", ""))
+        memory = None
+        if fly.repair_memory and result["outcome"] == "patch":
+            prediction = fix.get("prediction")
+            if not isinstance(prediction, str) or not prediction.strip() or len(prediction) > 500:
+                return fail("repair memory requires a nonempty prediction of at most 500 characters")
+            patch_path = attempt_dir / "fix.patch"
+            with os.fdopen(os.open(patch_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+                subprocess.run(
+                    ["git", "--literal-pathspecs", "-C", str(worktree), "diff",
+                     "--binary", "--no-ext-diff", "--no-textconv", base_sha, head_sha, "--", *result["fix_paths"]],
+                    stdout=output, stderr=subprocess.PIPE, check=True,
+                )
+            memory = result["repair_memory"] = {
+                "repo": str(repo),
+                "prediction": prediction.strip(),
+                "patch": str(patch_path.relative_to(DEFAULT_STATE)),
+                "examples": [entry["id"] for entry in examples],
+            }
+            store.save_running_attempt_result(conn, attempt_id, head_sha=head_sha, result_json=json.dumps(result))
 
         from . import evals
 
@@ -777,6 +834,13 @@ def _run_attempt_unlocked(
             online=True,
             autonomous=True,
         )
+        if memory is not None:
+            memory["observations"] = [
+                {key: row[key] for key in ("id", "kind", "verdict")}
+                for row in verdict_rows
+                if row["id"] not in holdout and row["verdict"] != "skipped" and not row.get("check_error")
+            ]
+            store.save_running_attempt_result(conn, attempt_id, head_sha=head_sha, result_json=json.dumps(result))
         own_row = next((row for row in verdict_rows if row["id"] == case_id), None)
         if own_row is None:
             return fail(f"suite run returned no verdict for case {case_id}")

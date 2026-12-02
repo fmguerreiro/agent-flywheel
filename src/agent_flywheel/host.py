@@ -154,6 +154,8 @@ class Flywheel:
     home: Path
     state: Path
     online_harnesses: tuple[OnlineEvaluationHarness, ...] = ()
+    repair_memory: bool = False
+
     @property
     def db_path(self) -> Path:
         return self.home / "flywheel.sqlite"
