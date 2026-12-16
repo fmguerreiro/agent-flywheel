@@ -12,9 +12,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agent_flywheel import evals
 from agent_flywheel.host import OnlineEvaluation
+from agent_flywheel.hosts import DotfilesHost
 
 
 class OnlineHarnessEvalTest(unittest.TestCase):
+    def test_dotfiles_home_skips_only_unavailable_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tree, home = root / "tree", root / "home"
+            agent = tree / "roles/omp/files/agent"
+            commands = agent / "commands"
+            commands.mkdir(parents=True)
+            (commands / "local.md").symlink_to(root / "not-in-archive.md")
+            (commands / "removed.md").symlink_to("missing.md")
+            (agent.parent / "shared.md").write_text("committed command")
+            (commands / "alias.md").symlink_to("../../shared.md")
+
+            with mock.patch("agent_flywheel.hosts.pinned_omp_config", return_value=None):
+                DotfilesHost(tree).stage_home(tree, home)
+
+            staged = home / ".omp/agent/commands"
+            self.assertEqual([path.name for path in staged.iterdir()], ["alias.md"])
+            self.assertEqual((staged / "alias.md").read_text(), "committed command")
+
     def make_case(self, root: Path, kind: str, **kwargs) -> evals.Case:
         case_dir = root / "case"
         case_dir.mkdir()

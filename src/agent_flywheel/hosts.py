@@ -40,6 +40,11 @@ def _resolve_evals_root(repo: Path, evals_root: str | Path) -> Path:
     return candidate if candidate.is_absolute() else repo / candidate
 
 
+def _dangling_links(directory: str, names: list[str]) -> list[str]:
+    root = Path(directory)
+    return [name for name in names if (entry := root / name).is_symlink() and not entry.exists()]
+
+
 class DotfilesHost:
     """The host this flywheel grew up in: omp and Claude Code configuration
     staged out of an Ansible-style dotfiles tree.
@@ -61,7 +66,7 @@ class DotfilesHost:
         omp_agent_src = tree / "roles" / "omp" / "files" / "agent"
         if omp_agent_src.is_dir():
             agent_dst = home / ".omp" / "agent"
-            shutil.copytree(omp_agent_src, agent_dst, dirs_exist_ok=True)
+            shutil.copytree(omp_agent_src, agent_dst, dirs_exist_ok=True, ignore=_dangling_links)
             pinned = pinned_omp_config()
             if pinned is not None:
                 shutil.copyfile(pinned, agent_dst / "config.yml")
