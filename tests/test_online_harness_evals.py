@@ -177,6 +177,55 @@ class OnlineHarnessEvalTest(unittest.TestCase):
                 ["omp", "-p", "--approval-mode=write", "--tools=read,edit,write,grep,glob", "prompt"],
             )
 
+    def test_omp_behavioral_opt_in_passes_events_to_verifier(self):
+        events = (
+            '{"type":"tool_execution_start","toolCallId":"check"}\n'
+            '{"type":"tool_execution_end","toolCallId":"check","isError":false}\n'
+        )
+        external = mock.Mock()
+        external.name = "omp"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case_dir = root / "case"
+            case_dir.mkdir()
+            (case_dir / "prompt.txt").write_text("prompt")
+            (case_dir / "verify.sh").write_text(f"cmp -s - <(printf '%s' '{events}')\n")
+            case = evals._parse_case(case_dir, {
+                "id": "case",
+                "kind": "behavioral",
+                "harness": "omp",
+                "component": "test",
+                "severity": "low",
+                "online": True,
+                "behavioral": {
+                    "prompt_file": "prompt.txt",
+                    "fixture": "fixture",
+                    "verify": "verify.sh",
+                    "omp_events": True,
+                },
+            })
+            run = evals.subprocess.run
+
+            def run_with_omp_events(args, **kwargs):
+                if args[0] != "/test/sandbox-exec":
+                    return run(args, **kwargs)
+                self.assertIn("--mode=json", args)
+                return evals.subprocess.CompletedProcess(args, 0, events, "")
+
+            with (
+                mock.patch.object(evals.sys, "platform", "darwin"),
+                mock.patch.object(evals.shutil, "which", side_effect=lambda name: f"/test/{name}"),
+                mock.patch.object(evals, "_isolated_env", return_value={}),
+                mock.patch.object(evals, "_reached_provider", return_value=None),
+                mock.patch.object(evals.subprocess, "run", side_effect=run_with_omp_events),
+            ):
+                result = evals.run_case(
+                    case, tree=root, home=root, online=True, online_harnesses=(external,),
+                )
+
+        self.assertEqual(result, evals.Result(True, False, "ok", {"returncode": 0}))
+        external.run.assert_not_called()
+
     def test_adapter_rejects_operations_not_returned_by_tool(self):
         operation = {"id": "B", "operation": "publish_draft", "human_status": "awaiting_ci", "state": "pending"}
         with tempfile.TemporaryDirectory() as directory:

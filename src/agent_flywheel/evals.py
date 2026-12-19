@@ -54,6 +54,13 @@ class Case:
     fixture: str | None = None
     verify: str | None = None
     adapter: str | None = None
+    omp_events: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.omp_events, bool):
+            raise ValueError(f"case {self.id!r} omp_events must be a boolean")
+        if self.omp_events and (self.kind != "behavioral" or self.harness != "omp"):
+            raise ValueError(f"case {self.id!r} omp_events requires an OMP behavioral case")
 
 
 def _required_case_field(value: str | None, case: Case, field: str) -> str:
@@ -103,6 +110,7 @@ def _parse_case(case_dir: Path, data: dict) -> Case:
         fixture=section.get("fixture"),
         verify=section.get("verify"),
         adapter=adapter,
+        omp_events=section.get("omp_events", False),
     )
 
 
@@ -301,6 +309,8 @@ def _run_online_harness(
         adapter_path = adapter_dir / f"{case.adapter}.ts"
         shutil.copyfile(_ADAPTERS[case.adapter], adapter_path)
     args = _harness_command(harness_bin, prompt, adapter_path)
+    if case.omp_events:
+        args.insert(-1, "--mode=json")
     if adapter_path is not None:
         overlay = home / ".omp" / "eval-adapters" / "settings.yml"
         overlay.write_text("advisor:\n  enabled: false\nprewalk:\n  enabled: false\n")
@@ -707,10 +717,12 @@ def _adapter_results_match(home: Path, scratch: Path) -> bool:
     return sorted(recorded, key=key) == sorted(operations, key=key) if isinstance(operations, list) else False
 
 
-def _harness_failure(proc: subprocess.CompletedProcess) -> Result | None:
+def _harness_failure(
+    proc: subprocess.CompletedProcess, *, include_stdout: bool = True
+) -> Result | None:
     if proc.returncode == 0:
         return None
-    output = (proc.stdout + proc.stderr).strip()
+    output = ((proc.stdout + proc.stderr) if include_stdout else proc.stderr).strip()
     detail = f": {output[:450]}" if output else ""
     return Result(
         False,
@@ -843,7 +855,7 @@ def _run_behavioral(case: Case, tree: Path, home: Path, harness_bin: str) -> Res
             return Result(False, True, f"infra: {exc}", {"infra": True})
         except subprocess.TimeoutExpired:
             return Result(False, False, "harness timed out", {})
-        if failure := _harness_failure(harness_proc):
+        if failure := _harness_failure(harness_proc, include_stdout=not case.omp_events):
             return failure
 
         infra = _reached_provider(home, harness_bin)
@@ -856,6 +868,7 @@ def _run_behavioral(case: Case, tree: Path, home: Path, harness_bin: str) -> Res
             proc = subprocess.run(
                 ["bash", str(case.path / case.verify)],
                 cwd=scratch,
+                input=harness_proc.stdout if case.omp_events else None,
                 check=False,
                 capture_output=True,
                 text=True,
@@ -893,7 +906,7 @@ def run_case(
             False, True, f"{case.kind} case skipped (pass --online to run)", {}
         )
 
-    if harness := _external_harness(case.harness, online_harnesses):
+    if not case.omp_events and (harness := _external_harness(case.harness, online_harnesses)):
         if case.kind == "dispatch":
             return _run_external_dispatch(case, tree, home, harness)
         if case.kind == "behavioral":
